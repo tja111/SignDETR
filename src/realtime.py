@@ -26,7 +26,7 @@ transforms = A.Compose(
         ]
     )
 
-model = DETR(num_classes=4)
+model = DETR(num_classes=10)
 model.eval()
 model.load_pretrained('checkpoints/99_model.pt')
 CLASSES = get_classes() 
