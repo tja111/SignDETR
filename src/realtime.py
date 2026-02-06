@@ -1,4 +1,5 @@
 import cv2
+import os
 import torch
 from torch import load
 from model import DETR
@@ -8,7 +9,8 @@ from utils.setup import get_classes, get_colors
 from utils.logger import get_logger
 from utils.rich_handlers import DetectionHandler, create_detection_live_display
 import sys
-import time 
+import time
+from pathlib import Path
 
 
 # Initialize logger and handlers
@@ -26,14 +28,54 @@ transforms = A.Compose(
         ]
     )
 
-model = DETR(num_classes=10)
+def resource_path(relative_path: str) -> str:
+    base = getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent.parent
+    return str(Path(base, relative_path))
+
+model = DETR(num_classes=19)
 model.eval()
-model.load_pretrained('checkpoints/99_model.pt')
+model.load_pretrained(resource_path('checkpoints/99_model.pt'))
 CLASSES = get_classes() 
 COLORS = get_colors() 
 
 logger.realtime("Starting camera capture...")
-cap = cv2.VideoCapture(0)
+# Camera index can be provided as the first CLI argument
+cam_index = 0
+if len(sys.argv) > 1:
+    try:
+        cam_index = int(sys.argv[1])
+    except Exception:
+        pass
+try:
+    backend = cv2.CAP_DSHOW if os.name == "nt" else None
+    if backend is not None:
+        cap = cv2.VideoCapture(cam_index, backend)
+    else:
+        cap = cv2.VideoCapture(cam_index)
+except Exception:
+    cap = cv2.VideoCapture(cam_index)
+try:
+    # Resolution and FPS
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    # Low latency buffer
+    if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    # Force MJPG where available
+    try:
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        cap.set(cv2.CAP_PROP_FOURCC, fourcc)
+    except Exception:
+        pass
+    # Attempt to reduce flicker
+    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
+    if hasattr(cv2, "CAP_PROP_AUTOFOCUS"):
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+    if hasattr(cv2, "CAP_PROP_AUTO_WB"):
+        cap.set(cv2.CAP_PROP_AUTO_WB, 0)
+except Exception:
+    pass
 
 # Window name for OpenCV preview
 WINDOW_NAME = 'Frame'

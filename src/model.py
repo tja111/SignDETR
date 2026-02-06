@@ -129,7 +129,9 @@ class DETR(nn.Module):
     def load_pretrained(self, checkpoint_path: str):
         """Load pretrained weights with logging."""
         try:
-            self.load_state_dict(torch.load(checkpoint_path))
+            device = next(self.parameters()).device
+            state_dict = torch.load(checkpoint_path, map_location=device)
+            self.load_state_dict(state_dict)
             self.model_handler.log_model_loading(checkpoint_path, success=True)
         except Exception as e:
             self.logger.error(f"Failed to load checkpoint: {str(e)}")
@@ -137,5 +139,5 @@ class DETR(nn.Module):
 
 
 if __name__ == '__main__': 
-    model = DETR(num_classes=10)
+    model = DETR(num_classes=19)
     summary(model, (5,3,224,224))
