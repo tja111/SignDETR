@@ -32,7 +32,7 @@ def resource_path(relative_path: str) -> str:
     base = getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent.parent
     return str(Path(base, relative_path))
 
-model = DETR(num_classes=19)
+model = DETR(num_classes=26)
 model.eval()
 model.load_pretrained(resource_path('checkpoints/99_model.pt'))
 CLASSES = get_classes() 

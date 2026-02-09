@@ -103,7 +103,7 @@ class SignBridgeApp:
             A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             A_ToTensorV2(),
         ])
-        self.model = DETR(num_classes=19)
+        self.model = DETR(num_classes=26)
         self.model.eval()
         ckpt_path = resource_path("checkpoints/99_model.pt")
         try:

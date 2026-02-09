@@ -50,6 +50,18 @@ class DETRData(Dataset):
         ]
         self.data_handler.log_transform_info(transform_list)             
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["logger"] = None
+        state["data_handler"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self.logger is None or self.data_handler is None:
+            self.logger = get_logger("data_loader")
+            self.data_handler = DataLoaderHandler()
+
     def safe_transform(self, image, bboxes, labels, max_attempts=50):
         self.transform = A.Compose(
             [   

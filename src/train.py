@@ -27,19 +27,22 @@ if __name__ == '__main__':
         torch.backends.cudnn.benchmark = True
     
     # Training knobs (override with env vars if needed)
-    batch_size = int(os.getenv("BATCH_SIZE", "8"))
+    batch_size = int(os.getenv("BATCH_SIZE", "64"))
     grad_accum_steps = int(os.getenv("GRAD_ACCUM_STEPS", "1"))
     test_every = int(os.getenv("TEST_EVERY", "5"))
     epochs = int(os.getenv("EPOCHS", "100"))
     early_patience = int(os.getenv("EARLY_STOP_PATIENCE", "7"))
     early_min_delta = float(os.getenv("EARLY_STOP_MIN_DELTA", "0.0"))
     freeze_backbone_epochs = int(os.getenv("FREEZE_BACKBONE_EPOCHS", "5"))
-    default_workers = "0" if os.name == "nt" else "4"
+    default_workers = "4" if os.name == "nt" else "6"
     num_workers = int(os.getenv("NUM_WORKERS", default_workers))
-    prefetch_factor = int(os.getenv("PREFETCH_FACTOR", "2"))
+    prefetch_factor = int(os.getenv("PREFETCH_FACTOR", "4"))
     persistent_workers = num_workers > 0
 
-    train_dataset = DETRData('data/train') 
+    num_classes = 26
+    weights= {'class_weighting': 1, 'bbox_weighting': 5, 'giou_weighting': 2}
+
+    train_dataset = DETRData('data/train')
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=batch_size,
@@ -63,7 +66,6 @@ if __name__ == '__main__':
         persistent_workers=persistent_workers,
     )
 
-    num_classes = 19
     model = DETR(num_classes=num_classes)
     model = model.to(device)
     model.log_model_info()
@@ -73,7 +75,6 @@ if __name__ == '__main__':
     scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(opt, len(train_dataloader)*30, T_mult=2)
     scaler = torch.amp.GradScaler("cuda", enabled=torch.cuda.is_available())
 
-    weights= {'class_weighting': 1, 'bbox_weighting': 5, 'giou_weighting': 2}
     matcher = HungarianMatcher(weights)
     criterion = DETRLoss(num_classes=num_classes, matcher=matcher, weight_dict=weights, eos_coef=0.1)
     criterion = criterion.to(device)  # Move loss function to GPU
