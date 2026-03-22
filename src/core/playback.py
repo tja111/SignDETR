@@ -1,8 +1,8 @@
 from typing import List, Tuple
 
 VOCAB_WORDS = {
-    "HELLO", "THANKYOU", "YES", "NO", "SORRY", "PLEASE",
-    "HELP", "ILOVEYOU", "GOODMORNING", "GOODBYE"
+    "HELLO", "HELP", "ILOVEYOU", "MY_NAME_IS",
+    "NO", "PLEASE", "SORRY", "THANKYOU", "WHERE", "YES"
 }
 
 def text_to_sequence(text: str) -> List[Tuple[str, str]]:

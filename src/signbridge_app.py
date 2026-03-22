@@ -4,6 +4,7 @@ import time
 import threading
 from pathlib import Path
 import subprocess
+import json
 
 import cv2
 import torch
@@ -16,7 +17,7 @@ except Exception:
 from PIL import Image, ImageTk
 
 from model import DETR
-from utils.setup import get_classes, get_colors
+from utils.setup import get_colors
 from utils.boxes import rescale_bboxes
 from core.smoothing import SmoothingBuffer
 from core.playback import text_to_sequence
@@ -30,6 +31,13 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 ASSETS_ICON = ASSETS_DIR / "icon.ico"
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
 VENV_PYTHONW = PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe"
+
+ALPHABET_CKPT = "checkpoints/alphabet_model.pt"
+WORDS_CKPT = "checkpoints/words/words_model.pt"
+WORD_CLASSES = [
+    "Hello", "Help", "Iloveyou", "My_Name_IS",
+    "No", "Please", "Sorry", "ThankYou", "Where", "Yes"
+]
 
 PREVIEW_W = 520
 PREVIEW_H = 300
@@ -75,6 +83,19 @@ class SignBridgeApp:
         self.cv_window_name = "SignBridge Preview"
         self._photo_cache = []
 
+        self._model_loading = False
+        self._model_lock = threading.Lock()
+        self.active_mode = "alphabet"
+        self.active_model = None
+        self.active_classes = None
+        self.active_colors = None
+        self._alphabet_model = None
+        self._words_model = None
+        self._alphabet_classes = None
+        self._words_classes = None
+        self._alphabet_colors = None
+        self._words_colors = None
+
         self.final_output = ""
         self.current_word = ""
         self.last_commit_letter = None
@@ -91,6 +112,20 @@ class SignBridgeApp:
         self.stable_since = 0.0
         self.last_none_ts = None
         self.rearm_ready = False
+        self.auto_speak = tk.BooleanVar(value=False)
+        self._last_auto_speak_ts = 0.0
+        self._auto_speak_idle = 2.5  # seconds of silence before auto-speaking
+
+        # Words-mode confidence accumulator
+        # Each frame the model's best prediction is added to its score bucket;
+        # all buckets decay each frame so stale evidence fades away.  When a
+        # bucket crosses _word_commit_thresh the word is committed.
+        self._word_scores: dict = {}      # label -> accumulated score
+        self._word_commit_ts: dict = {}   # label -> last commit timestamp
+        self._word_commit_thresh = 3.5    # total accumulated score to commit
+        self._word_decay = 0.82           # per-frame score decay (~0.82^15 ≈ 0.05)
+        self._word_cooldown = 2.0         # seconds before same word can commit again
+        self._word_min_conf = 0.20        # minimum raw confidence to accumulate
 
         # Temporal smoothing and TTS
         self.smoother = SmoothingBuffer(window=9, switch_votes=3, min_conf=0.5)
@@ -103,17 +138,12 @@ class SignBridgeApp:
             A.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             A_ToTensorV2(),
         ])
-        self.model = DETR(num_classes=26)
-        self.model.eval()
-        ckpt_path = resource_path("checkpoints/99_model.pt")
-        try:
-            self.model.load_pretrained(ckpt_path)
-        except Exception as e:
-            messagebox.showerror("Model", f"Failed to load model at {ckpt_path}:\n{e}")
-        self.CLASSES = get_classes()
-        self.COLORS = get_colors()
+        self.model = None
+        self.CLASSES = []
+        self.COLORS = []
 
         self._build_ui()
+        self.set_mode("alphabet")
 
         self.root.bind_all("<space>", self._on_space)
         self.root.bind_all("<Return>", self._on_enter)
@@ -141,10 +171,15 @@ class SignBridgeApp:
         ttk.Label(controls, textvariable=self.detected_text).pack(side="left")
         ttk.Button(controls, text="🔊 Speak", command=self.on_speak).pack(side="left", padx=(12, 6))
         ttk.Button(controls, text="🗑️ Clear", command=self.on_clear).pack(side="left", padx=6)
+        ttk.Checkbutton(controls, text="Auto-Speak", variable=self.auto_speak).pack(side="left", padx=8)
+
+        self.word_progress = ttk.Progressbar(left, orient="horizontal", mode="determinate", maximum=100, value=0)
+        self.word_progress.pack(fill="x", padx=8, pady=(0, 4))
 
         self.output_lbl = ttk.Label(right, textvariable=self.output_text, anchor="nw", wraplength=520, font=("Segoe UI", 16))
         self.output_lbl.pack(fill="both", expand=True, padx=8, pady=8)
         right.bind("<Configure>", lambda e: self.output_lbl.configure(wraplength=max(200, e.width - 16)))
+        ttk.Button(right, text="💾 Save Transcript", command=self.on_save).pack(anchor="se", padx=8, pady=(0, 8))
 
         comms = ttk.LabelFrame(self.root, text="Hearing to Deaf Communication")
         comms.pack(fill="x", padx=12, pady=(0, 12))
@@ -186,6 +221,9 @@ class SignBridgeApp:
         ttk.Label(toolbar, text="Res:").pack(side="left", padx=(8, 2))
         self.res_var = tk.StringVar(value="640x480")
         ttk.Combobox(toolbar, textvariable=self.res_var, values=["640x480", "1280x720"], width=9, state="readonly").pack(side="left")
+        self.mode_var = tk.BooleanVar(value=False)
+        self.mode_toggle_btn = ttk.Button(toolbar, text="Mode: Alphabet", command=self._on_mode_toggle, width=16)
+        self.mode_toggle_btn.pack(side="left", padx=(8, 4))
         self.mjpg_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(toolbar, text="MJPG", variable=self.mjpg_var).pack(side="left", padx=4)
         self.lowlat_var = tk.BooleanVar(value=True)
@@ -196,6 +234,17 @@ class SignBridgeApp:
         ttk.Checkbutton(toolbar, text="Eval Mode", variable=self.eval_mode).pack(side="right", padx=4)
         self.status_lbl = ttk.Label(toolbar, text="")
         self.status_lbl.pack(side="right", padx=4)
+
+        # Confidence threshold slider row
+        thresh_row = ttk.Frame(self.root)
+        thresh_row.pack(fill="x", padx=12, pady=(0, 4))
+        ttk.Label(thresh_row, text="Word Sensitivity:").pack(side="left")
+        self._thresh_var = tk.DoubleVar(value=self._word_commit_thresh)
+        thresh_slider = ttk.Scale(thresh_row, from_=1.0, to=8.0, orient="horizontal",
+                                  variable=self._thresh_var, length=160,
+                                  command=lambda v: setattr(self, '_word_commit_thresh', float(v)))
+        thresh_slider.pack(side="left", padx=6)
+        ttk.Label(thresh_row, text="(lower = easier trigger)", foreground="gray").pack(side="left")
 
         commands = ttk.Frame(self.root)
         commands.pack(fill="x", padx=12, pady=(0, 12))
@@ -312,6 +361,15 @@ class SignBridgeApp:
     def _set_detected_text(self, text: str):
         self._run_on_ui(self.detected_text.set, text)
 
+    def _mode_label(self, mode: str) -> str:
+        return "Words Mode" if mode == "words" else "Alphabet Mode"
+
+    def _format_detected_text(self, label, mode: str, accepted: bool = False) -> str:
+        if label:
+            suffix = " ✓" if accepted else ""
+            return f"Detected: {label}{suffix} ({self._mode_label(mode)})"
+        return f"Detected: — ({self._mode_label(mode)})"
+
     def _update_output_display(self):
         text = self.final_output
         if self.current_word:
@@ -341,6 +399,58 @@ class SignBridgeApp:
         self.on_clear()
         return "break"
 
+    def _on_mode_toggle(self):
+        self.set_mode("alphabet" if self.active_mode == "words" else "words")
+
+    def set_mode(self, mode: str):
+        if mode not in ("alphabet", "words"):
+            return
+        if self._model_loading:
+            return
+
+        self._model_loading = True
+        self.status_lbl.configure(text="Loading model…")
+        self.mode_toggle_btn.configure(state="disabled")
+
+        def _load():
+            try:
+                if mode == "alphabet":
+                    model, classes, colors = self.load_alphabet_model()
+                else:
+                    model, classes, colors = self.load_words_model()
+
+                with self._model_lock:
+                    self.active_mode = mode
+                    self.active_model = model
+                    self.active_classes = classes
+                    self.active_colors = colors
+                    self.model = model
+                    self.CLASSES = classes
+                    self.COLORS = colors
+
+                self.smoother.clear()
+                self.current_word = ""
+                self.last_commit_letter = None
+                self.last_commit_ts = 0.0
+                self.last_accept_ts = None
+                self.last_seen_label = None
+                self.streak = 0
+                self.stable_since = 0.0
+                self.last_none_ts = None
+                self.rearm_ready = False
+                self._word_scores.clear()
+                self._word_commit_ts.clear()
+                self._update_output_display()
+                self._set_detected_text(self._format_detected_text(None, mode))
+            finally:
+                self._model_loading = False
+                label = "Mode: Words" if mode == "words" else "Mode: Alphabet"
+                self._run_on_ui(self.mode_var.set, mode == "words")
+                self._run_on_ui(self.mode_toggle_btn.configure, text=label, state="normal")
+                self._run_on_ui(self.status_lbl.configure, text="")
+
+        threading.Thread(target=_load, daemon=True).start()
+
     def _loop(self):
         while self.running and self.cap and self.cap.isOpened():
             ok, frame = self.cap.read()
@@ -348,14 +458,30 @@ class SignBridgeApp:
                 break
             frame = cv2.flip(frame, 1)
 
+            with self._model_lock:
+                model = self.active_model
+                classes_ref = self.active_classes or []
+                colors_ref = self.active_colors or []
+                mode = self.active_mode
+
+            if model is None:
+                time.sleep(0.01)
+                continue
+
             # Inference
             stable_label = None
             try:
+                device = next(model.parameters()).device
                 transformed = self.transforms(image=frame)
-                result = self.model(torch.unsqueeze(transformed['image'], dim=0))
+                inp = torch.unsqueeze(transformed['image'], dim=0).to(device)
+                with torch.no_grad():
+                    result = model(inp)
                 probs = result['pred_logits'].softmax(-1)[:, :, :-1]
                 max_probs, max_classes = probs.max(-1)
-                keep = max_probs > 0.5
+                # Use a lower confidence floor for bounding-box drawing in
+                # words mode so the user sees the box even at medium confidence.
+                draw_thresh = 0.3 if mode == "words" else 0.5
+                keep = max_probs > draw_thresh
                 bi, qi = torch.where(keep)
                 if len(qi) > 0:
                     top = max_probs[bi, qi].argmax()
@@ -367,63 +493,111 @@ class SignBridgeApp:
 
                 for bc, bp, bb in zip(classes, probas, bboxes):
                     idx = int(bc.detach().numpy())
-                    color = self.COLORS[idx]
+                    color = colors_ref[idx] if idx < len(colors_ref) else (0, 255, 0)
                     x1, y1, x2, y2 = map(int, bb.detach().numpy())
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
-                    label = self.CLASSES[idx]
+                    label = classes_ref[idx] if idx < len(classes_ref) else ""
                     (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
                     overlay = frame.copy()
                     cv2.rectangle(overlay, (x1, y1 - th - 10), (x1 + tw + 10, y1), color, -1)
                     frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
                     cv2.putText(frame, label, (x1 + 5, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-                    stable_label, _ = self.smoother.update(label, float(bp.detach().numpy()))
+                    if mode == "alphabet":
+                        stable_label, _ = self.smoother.update(label, float(bp.detach().numpy()))
 
                 now_ts = time.time()
-                valid_label = stable_label if (stable_label and len(stable_label) == 1 and stable_label in "ABCDEFGHIJKLMNOPQRS") else None
 
-                if valid_label is None:
-                    if self.last_none_ts is None:
-                        self.last_none_ts = now_ts
-                    if (now_ts - self.last_none_ts) >= self.no_det_gap:
-                        self.rearm_ready = True
-                    self.last_seen_label = None
-                    self.streak = 0
-                    self.stable_since = now_ts
-                    self._set_detected_text("Detected: —")
-                else:
-                    if self.last_commit_letter and valid_label != self.last_commit_letter:
-                        self.rearm_ready = True
+                # ── Alphabet mode: streak-based commit ───────────────────────
+                if mode == "alphabet":
+                    valid_label = stable_label if (stable_label and len(stable_label) == 1 and stable_label in "ABCDEFGHIJKLMNOPQRSTUVWXYZ") else None
 
-                    if valid_label == self.last_seen_label:
-                        self.streak += 1
+                    if valid_label is None:
+                        if self.last_none_ts is None:
+                            self.last_none_ts = now_ts
+                        if (now_ts - self.last_none_ts) >= self.no_det_gap:
+                            self.rearm_ready = True
+                            self.last_seen_label = None
+                            self.streak = 0
+                            self.stable_since = now_ts
+                        self._set_detected_text(self._format_detected_text(None, mode))
                     else:
-                        self.last_seen_label = valid_label
-                        self.streak = 1
-                        self.stable_since = now_ts
-                        self.last_none_ts = None
-
-                    stable_ok = (self.streak >= self.min_streak) or ((now_ts - self.stable_since) * 1000.0 >= self.min_stable_ms)
-                    if stable_ok:
-                        self._set_detected_text(f"Detected: {valid_label} ✓")
-                        self.last_accept_ts = now_ts
-
-                        can_commit = False
-                        if valid_label != self.last_commit_letter:
-                            can_commit = True
+                        if self.last_commit_letter and valid_label != self.last_commit_letter:
+                            self.rearm_ready = True
+                        if valid_label == self.last_seen_label:
+                            self.streak += 1
                         else:
-                            if (now_ts - self.last_commit_ts) >= self.repeat_gap and (self.rearm_ready or (now_ts - self.last_commit_ts) >= self.repeat_cooldown):
+                            self.last_seen_label = valid_label
+                            self.streak = 1
+                            self.stable_since = now_ts
+                            self.last_none_ts = None
+                        stable_ok = (self.streak >= self.min_streak) or ((now_ts - self.stable_since) * 1000.0 >= self.min_stable_ms)
+                        self._set_detected_text(self._format_detected_text(valid_label, mode, accepted=stable_ok))
+                        if stable_ok:
+                            self.last_accept_ts = now_ts
+                            can_commit = False
+                            if valid_label != self.last_commit_letter:
                                 can_commit = True
+                            elif (now_ts - self.last_commit_ts) >= self.repeat_gap and (self.rearm_ready or (now_ts - self.last_commit_ts) >= self.repeat_cooldown):
+                                can_commit = True
+                            if can_commit:
+                                self.current_word += valid_label
+                                self.last_commit_letter = valid_label
+                                self.last_commit_ts = now_ts
+                                self.rearm_ready = False
+                                self._update_output_display()
 
-                        if can_commit:
-                            self.current_word += valid_label
-                            self.last_commit_letter = valid_label
-                            self.last_commit_ts = now_ts
-                            self.rearm_ready = False
-                            self._update_output_display()
+                    if self.current_word and self.last_accept_ts and (now_ts - self.last_accept_ts) >= self.idle_timeout:
+                        self._finalize_word()
+                        self.last_accept_ts = None
 
-                if self.current_word and self.last_accept_ts and (now_ts - self.last_accept_ts) >= self.idle_timeout:
-                    self._finalize_word()
-                    self.last_accept_ts = None
+                # ── Words mode: decaying confidence accumulator ───────────────
+                else:
+                    # Take the best prediction across ALL queries (not just > draw_thresh)
+                    # so we accumulate evidence even at lower confidence.
+                    raw_val, raw_qi = max_probs[0].max(0)
+                    raw_conf = float(raw_val.detach())
+                    raw_idx = int(max_classes[0, raw_qi])
+                    raw_label = (
+                        classes_ref[raw_idx]
+                        if raw_conf >= self._word_min_conf and raw_idx < len(classes_ref)
+                        else None
+                    )
+
+                    # Decay all buckets each frame so stale evidence fades away.
+                    for k in list(self._word_scores.keys()):
+                        self._word_scores[k] *= self._word_decay
+                        if self._word_scores[k] < 0.05:
+                            del self._word_scores[k]
+
+                    # Accumulate evidence for this frame's best guess.
+                    if raw_label:
+                        self._word_scores[raw_label] = self._word_scores.get(raw_label, 0.0) + raw_conf
+
+                    # Find the leading candidate.
+                    if self._word_scores:
+                        best_word = max(self._word_scores, key=lambda k: self._word_scores[k])
+                        best_score = self._word_scores[best_word]
+                    else:
+                        best_word, best_score = None, 0.0
+
+                    # Show live feedback with a progress percentage.
+                    if best_word and best_score > 0.3:
+                        pct = int(min(100, best_score / self._word_commit_thresh * 100))
+                        mark = "\u2713" if best_score >= self._word_commit_thresh else "\u2026"
+                        self._set_detected_text(f"Detected: {best_word} [{pct}%] {mark} (Words Mode)")
+                        self._run_on_ui(self.word_progress.configure, value=pct)
+                    else:
+                        self._set_detected_text("Detected: \u2014 (Words Mode)")
+                        self._run_on_ui(self.word_progress.configure, value=0)
+
+                    # Commit once the accumulated score crosses the threshold.
+                    if best_word and best_score >= self._word_commit_thresh:
+                        last_commit = self._word_commit_ts.get(best_word, 0.0)
+                        if (now_ts - last_commit) >= self._word_cooldown:
+                            self._word_commit_ts[best_word] = now_ts
+                            self._word_scores[best_word] = 0.0
+                            self._append_output(best_word)
+                            self._run_on_ui(self._append_history, best_word)
             except Exception as e:
                 self._set_detected_text(f"Error: {e}")
 
@@ -474,6 +648,14 @@ class SignBridgeApp:
         txt = self.final_output.strip()
         self.final_output = f"{txt} {token}" if txt else token
         self._update_output_display()
+        # Auto-speak: fire TTS after a pause when auto-speak is enabled
+        self._last_auto_speak_ts = time.time()
+        if self.auto_speak.get():
+            def _delayed_speak(expected_ts):
+                if self._last_auto_speak_ts == expected_ts:
+                    self.tts.speak(self.final_output)
+            ts = self._last_auto_speak_ts
+            self.root.after(int(self._auto_speak_idle * 1000), _delayed_speak, ts)
 
     def _finalize_word(self):
         if not self.current_word:
@@ -502,8 +684,10 @@ class SignBridgeApp:
         self.stable_since = 0.0
         self.last_none_ts = None
         self.rearm_ready = False
+        self._word_scores.clear()
+        self._word_commit_ts.clear()
         self.output_text.set("")
-        self.detected_text.set("Detected: —")
+        self.detected_text.set(self._format_detected_text(None, self.active_mode))
         for chip in self.history_chips:
             chip.destroy()
         self.history_chips.clear()
@@ -519,6 +703,20 @@ class SignBridgeApp:
         self.playback_canvas.create_window((0, 0), window=self.playback_inner, anchor="nw")
         self.playback_inner.bind("<Configure>", lambda e: self.playback_canvas.configure(scrollregion=self.playback_canvas.bbox("all")))
         self.smoother.clear()
+
+    def on_save(self):
+        import datetime
+        text = self.final_output.strip()
+        if not text:
+            messagebox.showinfo("Save", "Nothing to save yet.")
+            return
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        save_path = PROJECT_ROOT / f"transcript_{ts}.txt"
+        try:
+            save_path.write_text(text, encoding="utf-8")
+            messagebox.showinfo("Saved", f"Transcript saved to:\n{save_path}")
+        except Exception as e:
+            messagebox.showerror("Save", f"Failed to save: {e}")
 
     def on_speak(self):
         try:
@@ -568,6 +766,72 @@ class SignBridgeApp:
         ttk.Button(row, text="🗂 Data", command=lambda: self._run_command([str(py), str(PROJECT_ROOT / 'src' / 'data.py')])).pack(side="left", padx=2, pady=2)
         lblstudio = PROJECT_ROOT / '.venv' / 'Scripts' / 'label-studio.exe'
         ttk.Button(row, text="🏷️ Label Studio", command=lambda: self._run_command([str(lblstudio)])).pack(side="left", padx=2, pady=2)
+
+    def _load_classes_from_meta(self, ckpt_rel, fallback):
+        ckpt_path = Path(resource_path(ckpt_rel))
+        meta_path = ckpt_path.with_name("meta.json")
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                classes = meta.get("classes")
+                if isinstance(classes, list) and classes:
+                    return classes
+            except Exception:
+                pass
+        return fallback
+
+    def load_alphabet_model(self):
+        if self._alphabet_model is not None and self._alphabet_classes is not None and self._alphabet_colors is not None:
+            return self._alphabet_model, self._alphabet_classes, self._alphabet_colors
+
+        fallback_classes = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        classes = self._load_classes_from_meta(ALPHABET_CKPT, fallback_classes)
+        model = DETR(num_classes=len(classes))
+        model.eval()
+        ckpt_path = resource_path(ALPHABET_CKPT)
+        try:
+            model.load_pretrained(ckpt_path)
+        except Exception as e:
+            messagebox.showerror("Model", f"Failed to load model at {ckpt_path}:\n{e}")
+
+        colors = self._resolve_colors(classes)
+        self._alphabet_model = model
+        self._alphabet_classes = classes
+        self._alphabet_colors = colors
+        return model, classes, colors
+
+    def load_words_model(self):
+        if self._words_model is not None and self._words_classes is not None and self._words_colors is not None:
+            return self._words_model, self._words_classes, self._words_colors
+
+        classes = self._load_classes_from_meta(WORDS_CKPT, WORD_CLASSES)
+        model = DETR(num_classes=len(classes))
+        model.eval()
+        ckpt_path = resource_path(WORDS_CKPT)
+        try:
+            model.load_pretrained(ckpt_path)
+        except Exception as e:
+            messagebox.showerror("Model", f"Failed to load model at {ckpt_path}:\n{e}")
+
+        colors = self._resolve_colors(classes)
+        self._words_model = model
+        self._words_classes = classes
+        self._words_colors = colors
+        return model, classes, colors
+
+    def _resolve_colors(self, classes):
+        colors = get_colors()
+        if isinstance(colors, list) and len(colors) >= len(classes):
+            return colors[:len(classes)]
+
+        palette = []
+        for i in range(len(classes)):
+            r = int((37 * i) % 255)
+            g = int((83 * i) % 255)
+            b = int((149 * i) % 255)
+            palette.append((r, g, b))
+        return palette
 
 
 def main():

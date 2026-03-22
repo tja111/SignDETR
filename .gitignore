@@ -16,8 +16,12 @@ data/archive
 checkpoints
 data/train/
 data/test/
+data/words/train/
+data/words/test/
 logs/
 pretrained/
+# Saved transcripts
+transcript_*.txt
 # macOS system files
 .DS_Store
 .DS_Store?

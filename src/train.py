@@ -11,8 +11,18 @@ import torch
 from utils.boxes import stacker
 import time
 import os
+import argparse
+
+WORD_CLASSES = [
+    "Hello", "Help", "Iloveyou", "My_Name_IS",
+    "No", "Please", "Sorry", "ThankYou", "Where", "Yes"
+]
 
 if __name__ == '__main__': 
+    parser = argparse.ArgumentParser(description="Train SignDETR")
+    parser.add_argument("--mode", choices=["alphabet", "words"], default="alphabet")
+    args = parser.parse_args()
+
     # Initialize logger and handlers
     logger = get_logger("training")
     logger.print_banner()
@@ -27,22 +37,35 @@ if __name__ == '__main__':
         torch.backends.cudnn.benchmark = True
     
     # Training knobs (override with env vars if needed)
-    batch_size = int(os.getenv("BATCH_SIZE", "64"))
+    batch_size = int(os.getenv("BATCH_SIZE", "8"))
     grad_accum_steps = int(os.getenv("GRAD_ACCUM_STEPS", "1"))
     test_every = int(os.getenv("TEST_EVERY", "5"))
     epochs = int(os.getenv("EPOCHS", "100"))
     early_patience = int(os.getenv("EARLY_STOP_PATIENCE", "7"))
     early_min_delta = float(os.getenv("EARLY_STOP_MIN_DELTA", "0.0"))
     freeze_backbone_epochs = int(os.getenv("FREEZE_BACKBONE_EPOCHS", "5"))
-    default_workers = "4" if os.name == "nt" else "6"
+    default_workers = "0" if os.name == "nt" else "4"
     num_workers = int(os.getenv("NUM_WORKERS", default_workers))
-    prefetch_factor = int(os.getenv("PREFETCH_FACTOR", "4"))
+    prefetch_factor = int(os.getenv("PREFETCH_FACTOR", "2"))
     persistent_workers = num_workers > 0
 
-    num_classes = 26
+    if args.mode == "words":
+        num_classes = len(WORD_CLASSES)
+        train_dir = "data/words/train"
+        test_dir = "data/words/test"
+        best_path = "checkpoints/words/best_model.pt"
+        final_path = "checkpoints/words/words_model.pt"
+        checkpoint_prefix = "checkpoints/words/words"
+    else:
+        num_classes = 26
+        train_dir = "data/train"
+        test_dir = "data/test"
+        best_path = "checkpoints/best_alphabet_model.pt"
+        final_path = "checkpoints/alphabet_model.pt"
+        checkpoint_prefix = "checkpoints/alphabet"
     weights= {'class_weighting': 1, 'bbox_weighting': 5, 'giou_weighting': 2}
 
-    train_dataset = DETRData('data/train')
+    train_dataset = DETRData(train_dir)
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=batch_size,
@@ -54,7 +77,7 @@ if __name__ == '__main__':
         persistent_workers=persistent_workers,
     )
 
-    test_dataset = DETRData('data/test', train=False)
+    test_dataset = DETRData(test_dir, train=False)
     test_dataloader = DataLoader(
         test_dataset,
         batch_size=batch_size,
@@ -85,6 +108,11 @@ if __name__ == '__main__':
     # Log training configuration
     training_config = {
         "Total Epochs": epochs,
+        "Mode": args.mode,
+        "Num Classes": num_classes,
+        "Train Dir": train_dir,
+        "Test Dir": test_dir,
+        "Final Checkpoint": final_path,
         "Batch Size": batch_size,
         "Train Batches": train_batches,
         "Test Batches": test_batches,
@@ -207,7 +235,6 @@ if __name__ == '__main__':
                     if avg_val_loss + early_min_delta < best_val_loss:
                         best_val_loss = avg_val_loss
                         early_stop_count = 0
-                        best_path = "checkpoints/best_model.pt"
                         save(model.state_dict(), best_path)
                         training_handler.save_checkpoint_status(best_path, epoch)
                     else:
@@ -218,7 +245,7 @@ if __name__ == '__main__':
                 
                 # Save checkpoints
                 if epoch % 10 == 0 and epoch != 0: 
-                    checkpoint_path = f"checkpoints/{epoch}_model.pt"
+                    checkpoint_path = f"{checkpoint_prefix}_{epoch}_model.pt"
                     save(model.state_dict(), checkpoint_path)
                     training_handler.save_checkpoint_status(checkpoint_path, epoch)
 
@@ -226,6 +253,6 @@ if __name__ == '__main__':
                 break
             
     # Final save
-    save(model.state_dict(), f"checkpoints/{epoch}_model.pt")
+    save(model.state_dict(), final_path)
     total_seconds = time.time() - total_start_time
     logger.info(f"⏱️ Total training time: {total_seconds/60:.2f} minutes")
